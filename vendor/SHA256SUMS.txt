@@ -1,0 +1,2 @@
+7461aefcd27c4ef0dd76f9ca5760f09466eb6b3f934432670c12132e7b3d6faa  /tmp/qrcards-dl.CC5Q/pdfjs-dist-6.5.438.tgz
+4f273385f024311f47ea4a183a13fc1fef21fac6fdca975c783353e6514fcb3c  /tmp/qrcards-dl.CC5Q/zxing-wasm-3.1.9.tgz

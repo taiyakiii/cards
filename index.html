@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; style-src 'self'; font-src 'self' data: blob:; connect-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Cards">
+<meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+<title>Cards</title>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+
+<!-- Card list -->
+<section id="s-list" class="screen">
+  <header class="bar">
+    <h1>Cards</h1>
+    <button id="menuBtn" class="icon" aria-label="Menu">•••</button>
+    <button id="addBtn" class="primary">+ Add</button>
+  </header>
+  <div id="installTip" class="tip" hidden>
+    <p><b>Use it like an app:</b> tap <b>Share</b> then <b>Add to Home Screen</b>, and add your cards from the home-screen icon. Safari and the home-screen app keep separate card lists.</p>
+    <button id="installTipClose" class="link">Got it</button>
+  </div>
+  <ul id="list" class="cards"></ul>
+  <div id="empty" class="empty" hidden>
+    <p class="big">No cards yet</p>
+    <p>Tap <b>+ Add</b> and pick a screenshot, photo or PDF with a QR code or barcode.</p>
+  </div>
+</section>
+
+<!-- Busy -->
+<section id="s-busy" class="screen center" hidden>
+  <div class="spinner" aria-hidden="true"></div>
+  <p id="busyText">Reading…</p>
+</section>
+
+<!-- Several codes found -->
+<section id="s-pick" class="screen" hidden>
+  <header class="bar">
+    <h1 class="small">Codes found</h1>
+    <button id="pickDone" class="primary">Done</button>
+  </header>
+  <p class="hint" id="pickHint"></p>
+  <ul id="pickList" class="picks"></ul>
+</section>
+
+<!-- No code found -->
+<section id="s-nocode" class="screen" hidden>
+  <header class="bar">
+    <h1 class="small">No code found</h1>
+  </header>
+  <p class="hint">I couldn't read a QR code or barcode in this file. You can save the picture as it is and show that instead, or try a sharper or tighter screenshot.</p>
+  <div class="preview"><img id="nocodeImg" alt="The picture you picked"></div>
+  <div class="actions">
+    <button id="nocodeSave" class="primary wide">Save the picture as a card</button>
+    <button id="nocodeRetry" class="wide">Pick another file</button>
+    <button id="nocodeCancel" class="link wide">Cancel</button>
+  </div>
+</section>
+
+<!-- New card details -->
+<section id="s-details" class="screen" hidden>
+  <header class="bar">
+    <button id="detailsCancel" class="link">Cancel</button>
+    <h1 class="small">New card</h1>
+    <button id="detailsSave" class="primary">Save</button>
+  </header>
+  <div class="preview white"><img id="detailsImg" alt="The code that will be shown"></div>
+  <p id="detailsStatus" class="status"></p>
+  <label id="detailsOrigWrap" class="check"><input type="checkbox" id="detailsOrig"> Show the original picture instead of a redrawn code</label>
+  <form id="detailsForm" class="form" autocomplete="off">
+    <label>Name <input id="detailsName" maxlength="80" placeholder="e.g. Gym, Concert, Library"></label>
+    <label><span>Note <span class="opt">(optional)</span></span> <input id="detailsNote" maxlength="200" placeholder="e.g. Seat 14C · Sat 14 Mar 19:30"></label>
+    <fieldset class="colors" id="detailsColors"><legend>Colour</legend></fieldset>
+  </form>
+</section>
+
+<!-- Show a card -->
+<section id="s-view" class="screen view" hidden>
+  <div class="viewTop">
+    <div>
+      <h2 id="viewName"></h2>
+      <p id="viewNote"></p>
+    </div>
+    <button id="viewDone" class="primary">Done</button>
+  </div>
+  <div class="viewCode"><img id="viewImg" alt=""></div>
+  <pre id="viewText" hidden></pre>
+  <div class="viewBottom">
+    <button id="viewTextBtn" class="link">Show text</button>
+    <button id="viewEdit" class="link">Edit</button>
+  </div>
+</section>
+
+<!-- Edit a card -->
+<section id="s-edit" class="screen" hidden>
+  <header class="bar">
+    <button id="editCancel" class="link">Cancel</button>
+    <h1 class="small">Edit card</h1>
+    <button id="editSave" class="primary">Save</button>
+  </header>
+  <form id="editForm" class="form" autocomplete="off">
+    <label>Name <input id="editName" maxlength="80"></label>
+    <label><span>Note <span class="opt">(optional)</span></span> <input id="editNote" maxlength="200"></label>
+    <fieldset class="colors" id="editColors"><legend>Colour</legend></fieldset>
+  </form>
+  <p id="editInfo" class="hint"></p>
+  <div class="actions row">
+    <button id="editUp">Move up</button>
+    <button id="editDown">Move down</button>
+  </div>
+  <div class="actions">
+    <button id="editDelete" class="danger wide">Delete card</button>
+  </div>
+</section>
+
+<!-- Menu / help -->
+<section id="s-menu" class="screen" hidden>
+  <header class="bar">
+    <h1 class="small">Cards</h1>
+    <button id="menuClose" class="primary">Close</button>
+  </header>
+  <div class="actions">
+    <button id="backupBtn" class="wide">Back up cards to a file</button>
+    <button id="restoreBtn" class="wide">Restore from a backup file</button>
+  </div>
+  <div class="help">
+    <h3>Adding a card</h3>
+    <p>Tap <b>+ Add</b>, then choose <b>Photo Library</b> for a screenshot or <b>Choose File</b> for a PDF saved in Files. To use a PDF from an email, save it to Files first. The code is read on this phone and redrawn sharply. Wallet-style codes work: QR, Aztec, PDF417, Data Matrix and the common barcodes.</p>
+    <h3>At the scanner</h3>
+    <p>Open the card and hold the phone flat to the scanner. The screen stays on while a card is open. Web apps can't change the screen brightness, so if a scanner struggles, swipe down for Control Center and turn the brightness up.</p>
+    <h3>Your data</h3>
+    <p>Cards are stored only on this phone, inside this app, and never leave it. The app works offline. If you remove the app from your home screen, its cards are deleted too, so use <b>Back up</b> now and then and keep the file in Files.</p>
+    <p>Codes that change every few seconds (some ticket and airline apps) can't be saved: a screenshot of them stops working.</p>
+  </div>
+  <p class="hint small" id="versionLine"></p>
+</section>
+
+<input type="file" id="fileInput" accept="image/*,application/pdf,.pdf" hidden>
+<input type="file" id="restoreInput" accept="application/json,.json" hidden>
+<div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>
