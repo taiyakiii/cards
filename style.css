@@ -80,7 +80,7 @@ button.wide { width: 100%; }
 .check input { width: 20px; height: 20px; margin: 1px 0 0; flex: none; }
 .form { display: grid; gap: 14px; margin-top: 8px; }
 .form label { display: grid; gap: 6px; font-size: 15px; color: var(--muted); }
-.form input {
+.form input, .form textarea {
   font: inherit; font-size: 17px; color: var(--fg); background: var(--panel);
   border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; width: 100%;
 }
@@ -119,3 +119,21 @@ button.wide { width: 100%; }
   background: rgba(30,30,30,.92); color: #fff; padding: 10px 16px; border-radius: 12px; font-size: 15px;
   max-width: calc(100% - 32px); z-index: 10; pointer-events: none;
 }
+
+/* Dates and expiry */
+.whenSet { border: none; padding: 0; margin: 0; }
+.whenSet legend { font-size: 15px; color: var(--muted); padding: 0; margin-bottom: 6px; }
+.whenRow { display: grid; grid-template-columns: 1.4fr 1fr auto; gap: 8px; align-items: center; }
+.whenRow input { min-width: 0; -webkit-appearance: none; appearance: none; min-height: 44px; }
+.whenHint { font-size: 13px; color: var(--muted); margin: 6px 0 0; }
+.whenHint.warn { color: #9a6700; }
+.status.info { color: var(--muted); }
+.tile .when { font-size: 14px; opacity: .95; font-weight: 500; }
+.tile .when:empty, .tile .note:empty { display: none; }
+.tile.expired { filter: saturate(.25); opacity: .85; }
+.expiredBtn { margin-top: 18px; color: var(--muted); }
+.barSpacer { min-width: 72px; }
+#viewWhen { font-weight: 600; color: #111; }
+.viewBadge { display: inline-block; margin: 0 0 6px !important; padding: 2px 10px; border-radius: 999px; background: #c62828; color: #fff !important; font-size: 13px; font-weight: 700; letter-spacing: .5px; text-transform: uppercase; }
+@media (prefers-color-scheme: dark) { .whenHint.warn { color: #d29922; } }
+.form textarea { resize: none; line-height: 1.35; }

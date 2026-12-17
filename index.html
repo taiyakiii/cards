@@ -34,8 +34,23 @@
   </div>
   <ul id="list" class="cards"></ul>
   <div id="empty" class="empty" hidden>
-    <p class="big">No cards yet</p>
+    <p class="big" id="emptyTitle">No cards yet</p>
     <p>Tap <b>+ Add</b> and pick a screenshot, photo or PDF with a QR code or barcode.</p>
+  </div>
+  <button id="expiredBtn" class="wide expiredBtn" hidden>Expired ›</button>
+</section>
+
+<!-- Expired cards -->
+<section id="s-expired" class="screen" hidden>
+  <header class="bar">
+    <button id="expiredBack" class="link">‹ Cards</button>
+    <h1 class="small">Expired</h1>
+    <span class="barSpacer"></span>
+  </header>
+  <p class="hint">Cards move here 12 hours after their date and time, or when you move them yourself. Open one to show it, restore it or delete it.</p>
+  <ul id="expiredList" class="cards"></ul>
+  <div class="actions">
+    <button id="expiredClear" class="danger wide">Delete all expired cards</button>
   </div>
 </section>
 
@@ -78,10 +93,20 @@
   </header>
   <div class="preview white"><img id="detailsImg" alt="The code that will be shown"></div>
   <p id="detailsStatus" class="status"></p>
+  <p id="detailsFound" class="status info" hidden></p>
   <label id="detailsOrigWrap" class="check"><input type="checkbox" id="detailsOrig"> Show the original picture instead of a redrawn code</label>
   <form id="detailsForm" class="form" autocomplete="off">
     <label>Name <input id="detailsName" maxlength="80" placeholder="e.g. Gym, Concert, Library"></label>
-    <label><span>Note <span class="opt">(optional)</span></span> <input id="detailsNote" maxlength="200" placeholder="e.g. Seat 14C · Sat 14 Mar 19:30"></label>
+    <label><span>Note <span class="opt">(optional)</span></span> <textarea id="detailsNote" rows="2" maxlength="200" placeholder="e.g. Seat 14C · Gate B22 · Ref ABC123"></textarea></label>
+    <fieldset class="whenSet">
+      <legend>Date and time <span class="opt">(optional)</span></legend>
+      <div class="whenRow">
+        <input type="date" id="detailsDate" aria-label="Date">
+        <input type="time" id="detailsTime" aria-label="Time">
+        <button type="button" id="detailsDateClear" class="link" aria-label="Clear date and time">Clear</button>
+      </div>
+      <p id="detailsWhenHint" class="whenHint"></p>
+    </fieldset>
     <fieldset class="colors" id="detailsColors"><legend>Colour</legend></fieldset>
   </form>
 </section>
@@ -90,8 +115,10 @@
 <section id="s-view" class="screen view" hidden>
   <div class="viewTop">
     <div>
+      <p id="viewBadge" class="viewBadge" hidden>Expired</p>
       <h2 id="viewName"></h2>
       <p id="viewNote"></p>
+      <p id="viewWhen"></p>
     </div>
     <button id="viewDone" class="primary">Done</button>
   </div>
@@ -112,11 +139,23 @@
   </header>
   <form id="editForm" class="form" autocomplete="off">
     <label>Name <input id="editName" maxlength="80"></label>
-    <label><span>Note <span class="opt">(optional)</span></span> <input id="editNote" maxlength="200"></label>
+    <label><span>Note <span class="opt">(optional)</span></span> <textarea id="editNote" rows="2" maxlength="200"></textarea></label>
+    <fieldset class="whenSet">
+      <legend>Date and time <span class="opt">(optional)</span></legend>
+      <div class="whenRow">
+        <input type="date" id="editDate" aria-label="Date">
+        <input type="time" id="editTime" aria-label="Time">
+        <button type="button" id="editDateClear" class="link" aria-label="Clear date and time">Clear</button>
+      </div>
+      <p id="editWhenHint" class="whenHint"></p>
+    </fieldset>
     <fieldset class="colors" id="editColors"><legend>Colour</legend></fieldset>
   </form>
   <p id="editInfo" class="hint"></p>
-  <div class="actions row">
+  <div class="actions">
+    <button id="editExpire" class="wide">Move to Expired</button>
+  </div>
+  <div class="actions row" id="editMoveRow">
     <button id="editUp">Move up</button>
     <button id="editDown">Move down</button>
   </div>
@@ -138,6 +177,9 @@
   <div class="help">
     <h3>Adding a card</h3>
     <p>Tap <b>+ Add</b>, then choose <b>Photo Library</b> for a screenshot or <b>Choose File</b> for a PDF saved in Files. To use a PDF from an email, save it to Files first. The code is read on this phone and redrawn sharply. Wallet-style codes work: QR, Aztec, PDF417, Data Matrix and the common barcodes.</p>
+    <p>The app also reads the text on the ticket, still on this phone, and fills in the seat, gate, times, booking reference and date when it can find them. Check them before saving: it's a best guess.</p>
+    <h3>Expiry</h3>
+    <p>A card with a date moves to <b>Expired</b> 12 hours after that date and time, or at noon the next day if it has no time. Cards without a date stay until you move them yourself: <b>Edit → Move to Expired</b>. Expired cards are kept at the bottom of the list under <b>Expired</b>, where you can still show them, restore them or delete them.</p>
     <h3>At the scanner</h3>
     <p>Open the card and hold the phone flat to the scanner. The screen stays on while a card is open. Web apps can't change the screen brightness, so if a scanner struggles, swipe down for Control Center and turn the brightness up.</p>
     <h3>Your data</h3>

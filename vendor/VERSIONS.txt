@@ -1,3 +1,7 @@
 zxing-wasm 3.1.9 (MIT; wraps zxing-cpp, Apache-2.0) from registry.npmjs.org
 pdfjs-dist 6.5.438 legacy build (Apache-2.0) from registry.npmjs.org
 Downloaded 2026-12-11.
+tesseract.js 7.0.0 (Apache-2.0): dist/tesseract.esm.min.js + dist/worker.min.js
+tesseract.js-core 7.0.0 (Apache-2.0): tesseract-core-simd-lstm.js + .wasm only (LSTM, SIMD)
+@tesseract.js-data/eng 1.0.0 (Apache-2.0 data, MIT package): 4.0.0_best_int/eng.traineddata.gz
+Added 2026-12-16.

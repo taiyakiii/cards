@@ -2,7 +2,9 @@
 // Codes are read on the device (zxing-wasm, pdf.js), redrawn as SVG, and stored in IndexedDB.
 // Nothing is sent anywhere: the only network requests are for this app's own files.
 
-const VERSION = '4ba3846d87';
+import { extractInfo, isExpired, expiresAt, whenToDate, joinWhen } from './extract.js';
+
+const VERSION = '19017cc535';
 const $ = (sel) => document.querySelector(sel);
 const COLORS = ['#0a66d8', '#1a7f37', '#c62828', '#8250df', '#bc4c00', '#1b7c83', '#9a6700', '#4b5563'];
 const READ_FORMATS = ['QRCode', 'MicroQRCode', 'RMQRCode', 'Aztec', 'PDF417', 'DataMatrix', 'Code128',
@@ -13,6 +15,16 @@ const FORMAT_NAMES = { QRCode: 'QR code', MicroQRCode: 'Micro QR', RMQRCode: 'rM
 const MAX_PDF_PAGES = 30;
 const fmtName = (f) => FORMAT_NAMES[f] || f || 'Picture';
 const appUrl = (p) => new URL(p, import.meta.url).href;
+const MDY = (navigator.language || 'en-US').toLowerCase().startsWith('en-us');   // 01/05 = Jan 5 in the US
+const fmtTime = (hhmm) => new Date(`2000-01-01T${hhmm}`).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+function fmtWhen(when) {
+  const d = whenToDate(when);
+  if (!d) return '';
+  const day = d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short',
+    ...(d.getFullYear() === new Date().getFullYear() ? {} : { year: 'numeric' }) });
+  return when.includes('T') ? `${day}, ${fmtTime(when.slice(11))}` : day;
+}
+const fmtDay = (t) => new Date(t).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
 
 window.__errs = [];
 window.addEventListener('error', (e) => window.__errs.push(String(e.message || e)));
@@ -46,7 +58,7 @@ const deleteCard = (id) => tx('readwrite', (s) => s.delete(id));
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
 
 // ---------- small helpers ----------
-const SCREENS = ['list', 'busy', 'pick', 'nocode', 'details', 'view', 'edit', 'menu'];
+const SCREENS = ['list', 'expired', 'busy', 'pick', 'nocode', 'details', 'view', 'edit', 'menu'];
 function show(name) {
   for (const s of SCREENS) $('#s-' + s).hidden = s !== name;
   window.scrollTo(0, 0);
@@ -133,6 +145,31 @@ function pdfjs() {
   return pdfjsPromise;
 }
 
+// On-device text recognition (Tesseract), used to read seat/time/reference off screenshots.
+let tessPromise;
+async function ocrWorker() {
+  tessPromise ??= import('./vendor/tesseract/tesseract.esm.min.js').then((m) => m.default || m);
+  tessPromise.catch(() => { tessPromise = null; });
+  const T = await tessPromise;
+  return T.createWorker('eng', 1, {
+    workerPath: appUrl('./vendor/tesseract/worker.min.js'),
+    corePath: appUrl('./vendor/tesseract/tesseract-core-simd-lstm.js'),
+    langPath: appUrl('./vendor/tesseract/lang'),
+    gzip: true, cacheMethod: 'none', workerBlobURL: false,
+  });
+}
+async function ocr(state, canvas) {
+  try {
+    state.worker ??= await ocrWorker();
+    const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
+    const { data } = await state.worker.recognize(blob);
+    return data.text || '';
+  } catch (e) {
+    console.warn('Text recognition unavailable:', e);
+    return '';
+  }
+}
+
 // ---------- turning a file into page images ----------
 const isPdf = (f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '');
 
@@ -182,8 +219,10 @@ async function* pdfPages(file) {
       const vp = page.getViewport({ scale });
       const [c, ctx] = makeCanvas(vp.width, vp.height);
       await page.render({ canvasContext: ctx, viewport: vp, background: '#ffffff' }).promise;
+      let text = '';
+      try { text = (await page.getTextContent()).items.map((t) => t.str + (t.hasEOL ? '\n' : ' ')).join(''); } catch { /* no text layer */ }
       page.cleanup();
-      yield { canvas: c, page: i, pages: n, total: doc.numPages };
+      yield { canvas: c, text, page: i, pages: n, total: doc.numPages };
     }
   } finally { await task.destroy(); }
 }
@@ -235,64 +274,120 @@ async function redraw(zx, r) {
   return textMatch;   // same text, different raw bytes: fine for normal scanners, or null if nothing matched
 }
 
-// Returns { found: [candidate...], fallback: dataURL of first page/picture, skippedPages }
+// Returns { found: [candidate...], fallback, fallbackInfo, skippedPages }.
+// Each candidate carries `info`: details read from the ticket text (see extract.js).
 async function scanFile(file) {
   const zx = await zxing();
   const found = [];
-  let fallback = null, skippedPages = 0;
+  let fallback = null, fallbackInfo = null, skippedPages = 0;
   const seen = new Set();
-  const handle = async (canvas, page) => {
+  const ocrState = {};
+  const infoOpts = { mdy: MDY, fmtTime };
+  const handle = async (canvas, page, pdfText, label) => {
     if (!fallback) fallback = scaledPng(canvas, 0, 0, canvas.width, canvas.height, 1600);
     const img = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, canvas.width, canvas.height);
-    const results = await zx.readBarcodes(img, READ_OPTS);
+    const results = (await zx.readBarcodes(img, READ_OPTS)).filter((r) => r.isValid);
+    const fresh = [];
     for (const r of results) {
-      if (!r.isValid) continue;
       const bytes = new Uint8Array(r.bytes);
       const key = r.format + ':' + toB64(bytes);
       if (seen.has(key)) continue;
       seen.add(key);
       const res = { format: r.format, text: r.text, bytes, contentType: r.contentType, ecLevel: r.ecLevel };
-      found.push({ ...res, page, crop: cropAround(canvas, r.position), redrawn: await redraw(zx, res) });
+      fresh.push({ ...res, page, crop: cropAround(canvas, r.position), redrawn: await redraw(zx, res) });
     }
+    // Text on the page: the PDF's own text if it has any, otherwise read it from the image.
+    let text = pdfText || '';
+    if (text.replace(/\s/g, '').length < 20 && (fresh.length || page <= 1)) {
+      await busy(`Reading the text on the ticket…${label}`);
+      text = await ocr(ocrState, canvas);
+    }
+    for (const f of fresh) { f.info = extractInfo(text, f.text, infoOpts); found.push(f); }
+    if (!fallbackInfo) fallbackInfo = extractInfo(text, '', infoOpts);
     canvas.width = canvas.height = 0;   // free memory early (matters on phones)
   };
-  if (isPdf(file)) {
-    for await (const p of pdfPages(file)) {
-      await busy(p.pages > 1 ? `Looking for codes… page ${p.page} of ${p.pages}` : 'Looking for codes…');
-      await handle(p.canvas, p.pages > 1 ? p.page : 0);
-      skippedPages = p.total - p.pages;
+  try {
+    if (isPdf(file)) {
+      for await (const p of pdfPages(file)) {
+        const label = p.pages > 1 ? ` page ${p.page} of ${p.pages}` : '';
+        await busy(`Looking for codes…${label}`);
+        await handle(p.canvas, p.pages > 1 ? p.page : 0, p.text, label);
+        skippedPages = p.total - p.pages;
+      }
+    } else {
+      await busy('Looking for codes…');
+      await handle(await imagePage(file), 0, '', '');
     }
-  } else {
-    await busy('Looking for codes…');
-    await handle(await imagePage(file), 0);
+  } finally {
+    ocrState.worker?.terminate().catch(() => {});
   }
-  return { found, fallback, skippedPages };
+  return { found, fallback, fallbackInfo, skippedPages };
 }
 
 // ---------- list ----------
 let cards = [];
+const activeCards = () => cards.filter((c) => !isExpired(c));
+const expiredCards = () => cards.filter((c) => isExpired(c))
+  .sort((a, b) => (b.expired || expiresAt(b.when) || 0) - (a.expired || expiresAt(a.when) || 0));
+let listScreen = 'list';   // which list "Done" returns to
+
+function tile(c, expired) {
+  const li = document.createElement('li');
+  const b = document.createElement('button');
+  b.className = 'tile' + (expired ? ' expired' : ''); b.style.background = c.color;
+  const name = document.createElement('span'); name.className = 'name'; name.textContent = c.name;
+  const note = document.createElement('span'); note.className = 'note'; note.textContent = c.note || '';
+  const when = document.createElement('span'); when.className = 'when';
+  when.textContent = expired
+    ? (c.expired ? `Moved to Expired ${fmtDay(c.expired)}` : `Expired ${fmtDay(expiresAt(c.when))}`) + (c.when ? ` · was ${fmtWhen(c.when)}` : '')
+    : fmtWhen(c.when);
+  const kind = document.createElement('span'); kind.className = 'kind'; kind.textContent = c.kind === 'image' ? 'Picture' : fmtName(c.format);
+  b.append(name, note, when, kind);
+  b.addEventListener('click', () => openCard(c.id));
+  li.append(b);
+  return li;
+}
+
 async function renderList() {
   releaseUrls();
   cards = await allCards();
-  const ul = $('#list');
-  ul.replaceChildren();
-  for (const c of cards) {
-    const li = document.createElement('li');
-    const b = document.createElement('button');
-    b.className = 'tile'; b.style.background = c.color;
-    const name = document.createElement('span'); name.className = 'name'; name.textContent = c.name;
-    const note = document.createElement('span'); note.className = 'note'; note.textContent = c.note || '';
-    const kind = document.createElement('span'); kind.className = 'kind'; kind.textContent = c.kind === 'image' ? 'Picture' : fmtName(c.format);
-    b.append(name, note, kind);
-    b.addEventListener('click', () => openCard(c.id));
-    li.append(b); ul.append(li);
-  }
-  $('#empty').hidden = cards.length > 0;
+  const active = activeCards(), expired = expiredCards();
+  $('#list').replaceChildren(...active.map((c) => tile(c, false)));
+  $('#empty').hidden = active.length > 0;
+  $('#emptyTitle').textContent = expired.length ? 'No active cards' : 'No cards yet';
+  $('#expiredBtn').hidden = !expired.length;
+  $('#expiredBtn').textContent = `Expired (${expired.length}) ›`;
+  listScreen = 'list';
   show('list');
 }
+async function renderExpired() {
+  releaseUrls();
+  cards = await allCards();
+  const expired = expiredCards();
+  if (!expired.length) return renderList();
+  $('#expiredList').replaceChildren(...expired.map((c) => tile(c, true)));
+  listScreen = 'expired';
+  show('expired');
+}
+$('#expiredBtn').addEventListener('click', () => renderExpired());
+$('#expiredBack').addEventListener('click', () => renderList());
+$('#expiredClear').addEventListener('click', async () => {
+  const expired = expiredCards();
+  if (!confirm(`Delete all ${expired.length} expired card${expired.length === 1 ? '' : 's'}? This can't be undone.`)) return;
+  await tx('readwrite', (st) => { for (const c of expired) st.delete(c.id); });
+  toast('Expired cards deleted');
+  renderList();
+});
+const backToList = () => (listScreen === 'expired' ? renderExpired() : renderList());
+// Cards expire while the app sits in the background: refresh the lists when it comes back.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (!$('#s-list').hidden) renderList();
+  else if (!$('#s-expired').hidden) renderExpired();
+});
 
 // ---------- adding ----------
-let scan = null;        // { found, fallback, added:Set, fileName }
+let scan = null;        // { found, fallback, fallbackInfo, added:Set, fileName }
 let draft = null;       // card being created
 
 $('#addBtn').addEventListener('click', () => { $('#fileInput').value = ''; $('#fileInput').click(); });
@@ -323,7 +418,7 @@ function showNoCode() {
 }
 $('#nocodeCancel').addEventListener('click', () => renderList());
 $('#nocodeSave').addEventListener('click', () => {
-  draft = baseDraft(); draft.kind = 'image'; draft.image = scan.fallback;
+  draft = baseDraft(); draft.kind = 'image'; draft.image = scan.fallback; draft._info = scan.fallbackInfo;
   openDetails(null);
 });
 
@@ -340,8 +435,8 @@ function showPicker() {
     img.alt = ''; img.src = f.redrawn ? svgUrl(f.redrawn.svg) : f.crop;
     const meta = document.createElement('span'); meta.className = 'meta';
     const t = document.createElement('b'); t.textContent = fmtName(f.format) + (f.page ? ` · page ${f.page}` : '');
-    const s = document.createElement('span'); s.textContent = f.text || `${f.bytes.length} bytes of data`;
-    meta.append(t, s);
+    const sub = document.createElement('span'); sub.textContent = f.info?.note || f.text || `${f.bytes.length} bytes of data`;
+    meta.append(t, sub);
     b.append(img, meta);
     if (scan.added.has(i)) { const badge = document.createElement('span'); badge.className = 'badge'; badge.textContent = 'Added'; b.append(badge); }
     b.addEventListener('click', () => startDetails(i));
@@ -363,10 +458,30 @@ function startDetails(index) {
   const f = scan.found[index];
   draft = baseDraft();
   draft.format = f.format; draft.text = f.text; draft.bytes = toB64(f.bytes);
-  draft._crop = f.crop; draft._redrawn = f.redrawn;
+  draft._crop = f.crop; draft._redrawn = f.redrawn; draft._info = f.info;
   if (f.redrawn) Object.assign(draft, { kind: 'code', svg: f.redrawn.svg, mode: f.redrawn.mode, options: f.redrawn.options });
   else Object.assign(draft, { kind: 'image', image: f.crop });
   openDetails(index);
+}
+
+function updateWhenHint(dateSel, timeSel, hintSel) {
+  const when = joinWhen($(dateSel).value, $(timeSel).value);
+  const hint = $(hintSel);
+  if (!when) { hint.textContent = 'No date: the card stays until you move it to Expired.'; hint.classList.remove('warn'); return; }
+  const exp = expiresAt(when);
+  const past = Date.now() >= exp;
+  hint.textContent = past
+    ? 'That was more than 12 hours ago, so this card will go straight to Expired.'
+    : `Moves to Expired ${fmtWhen(localWhen(Math.ceil(exp / 60000) * 60000))}.`;
+  hint.classList.toggle('warn', past);
+}
+function localWhen(t) {
+  const d = new Date(t);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+for (const [d, t, h] of [['#detailsDate', '#detailsTime', '#detailsWhenHint'], ['#editDate', '#editTime', '#editWhenHint']]) {
+  for (const sel of [d, t]) $(sel).addEventListener('input', () => updateWhenHint(d, t, h));
+  $(d + 'Clear').addEventListener('click', () => { $(d).value = ''; $(t).value = ''; updateWhenHint(d, t, h); });
 }
 
 let detailsIndex = null;
@@ -390,8 +505,17 @@ function openDetails(index) {
   }
   $('#detailsImg').src = draft.kind === 'image' ? draft.image : svgUrl(draft.svg);
   $('#detailsImg').classList.toggle('photo', draft.kind === 'image');
-  $('#detailsName').value = scan && index !== null && scan.found.length === 1 ? guessName() : '';
-  $('#detailsNote').value = '';
+  const info = draft._info || {};
+  const fileName = scan && index !== null && scan.found.length === 1 ? guessName() : '';
+  $('#detailsName').value = info.name || fileName;
+  $('#detailsNote').value = info.note || '';
+  $('#detailsDate').value = info.date || '';
+  $('#detailsTime').value = info.date ? info.time || '' : '';
+  const filled = [info.name && 'name', info.note && 'note', info.date && 'date', info.date && info.time && 'time'].filter(Boolean);
+  const list = filled.length > 1 ? `${filled.slice(0, -1).join(', ')} and ${filled.at(-1)}` : filled[0];
+  $('#detailsFound').hidden = !filled.length;
+  $('#detailsFound').textContent = filled.length ? `Filled in the ${list} from the ticket. Please check before saving.` : '';
+  updateWhenHint('#detailsDate', '#detailsTime', '#detailsWhenHint');
   colorPicker($('#detailsColors'), draft.color, (c) => { draft.color = c; });
   show('details');
 }
@@ -409,6 +533,8 @@ $('#detailsSave').addEventListener('click', async () => {
   if (card.kind === 'image') delete card.svg;
   card.name = $('#detailsName').value.trim() || (card.format ? fmtName(card.format) : 'Card');
   card.note = $('#detailsNote').value.trim();
+  const when = joinWhen($('#detailsDate').value, $('#detailsTime').value);
+  if (when) card.when = when;
   card.order = (cards.length ? Math.min(...cards.map((c) => c.order)) : 0) - 1;   // new cards go on top
   try {
     await putCards([card]);
@@ -417,7 +543,7 @@ $('#detailsSave').addEventListener('click', async () => {
   }
   cards = await allCards();
   if (scan && detailsIndex !== null) scan.added.add(detailsIndex);
-  toast('Card saved');
+  toast(isExpired(card) ? 'Saved to Expired: its date has passed' : 'Card saved');
   afterDetails();
 });
 function afterDetails() {
@@ -440,10 +566,14 @@ function openCard(id) {
   current = cards.find((c) => c.id === id);
   if (!current) return;
   releaseUrls();
-  $('#s-view').style.setProperty('--card', current.color);
+  const expired = isExpired(current);
+  $('#s-view').style.setProperty('--card', expired ? '#8a8a8e' : current.color);
   $('#viewName').textContent = current.name;
   $('#viewNote').textContent = current.note || '';
   $('#viewNote').hidden = !current.note;
+  $('#viewWhen').textContent = fmtWhen(current.when);
+  $('#viewWhen').hidden = !current.when;
+  $('#viewBadge').hidden = !expired;
   const img = $('#viewImg');
   img.src = cardSrc(current);
   img.alt = current.kind === 'image' ? 'Picture of the code' : fmtName(current.format);
@@ -455,7 +585,7 @@ function openCard(id) {
   show('view');
   keepAwake(true);
 }
-$('#viewDone').addEventListener('click', () => { keepAwake(false); current = null; renderList(); });
+$('#viewDone').addEventListener('click', () => { keepAwake(false); current = null; backToList(); });
 $('#viewTextBtn').addEventListener('click', () => {
   const t = $('#viewText'); t.hidden = !t.hidden;
   $('#viewTextBtn').textContent = t.hidden ? 'Show text' : 'Hide text';
@@ -465,28 +595,38 @@ $('#viewTextBtn').addEventListener('click', () => {
 let editColor = null;
 $('#viewEdit').addEventListener('click', () => {
   keepAwake(false);
+  const expired = isExpired(current);
   $('#editName').value = current.name;
   $('#editNote').value = current.note || '';
+  $('#editDate').value = (current.when || '').slice(0, 10);
+  $('#editTime').value = (current.when || '').slice(11, 16);
+  updateWhenHint('#editDate', '#editTime', '#editWhenHint');
   editColor = current.color;
   colorPicker($('#editColors'), editColor, (c) => { editColor = c; });
   const created = new Date(current.created).toLocaleDateString();
   $('#editInfo').textContent = current.kind === 'image'
     ? `Shows a picture. Added ${created}.`
     : `${fmtName(current.format)}, ${current.text.length} characters. Added ${created}.`;
+  $('#editMoveRow').hidden = expired;
+  $('#editExpire').textContent = expired ? 'Restore to active cards' : 'Move to Expired';
   updateMoveButtons();
   show('edit');
 });
 function updateMoveButtons() {
-  const i = cards.findIndex((c) => c.id === current.id);
+  const list = activeCards();
+  const i = list.findIndex((c) => c.id === current.id);
   $('#editUp').disabled = i <= 0;
-  $('#editDown').disabled = i < 0 || i >= cards.length - 1;
+  $('#editDown').disabled = i < 0 || i >= list.length - 1;
 }
 async function move(delta) {
-  const i = cards.findIndex((c) => c.id === current.id), j = i + delta;
-  if (i < 0 || j < 0 || j >= cards.length) return;
-  [cards[i], cards[j]] = [cards[j], cards[i]];
-  cards.forEach((c, k) => { c.order = k; });
-  await putCards(cards);
+  const list = activeCards();
+  const i = list.findIndex((c) => c.id === current.id), j = i + delta;
+  if (i < 0 || j < 0 || j >= list.length) return;
+  [list[i], list[j]] = [list[j], list[i]];
+  list.forEach((c, k) => { c.order = k; });
+  await putCards(list);
+  cards = await allCards();
+  current = cards.find((c) => c.id === current.id);
   updateMoveButtons();
   toast(delta < 0 ? 'Moved up' : 'Moved down', 1200);
 }
@@ -495,24 +635,48 @@ $('#editDown').addEventListener('click', () => move(1));
 $('#editForm').addEventListener('submit', (e) => { e.preventDefault(); $('#editSave').click(); });
 $('#editCancel').addEventListener('click', () => openCard(current.id));
 $('#editSave').addEventListener('click', async () => {
+  const wasExpired = isExpired(current);
   current.name = $('#editName').value.trim() || current.name;
   current.note = $('#editNote').value.trim();
   current.color = editColor;
+  const when = joinWhen($('#editDate').value, $('#editTime').value);
+  if (when) current.when = when; else delete current.when;
   await putCards([current]);
   cards = await allCards();
+  const nowExpired = isExpired(current);
+  if (nowExpired !== wasExpired) toast(nowExpired ? 'Moved to Expired: its date has passed' : 'Back in your active cards');
+  if (nowExpired !== wasExpired) listScreen = nowExpired ? 'expired' : 'list';
   openCard(current.id);
+});
+$('#editExpire').addEventListener('click', async () => {
+  if (isExpired(current)) {
+    // Restore: undo a manual expiry, and drop a date that has already passed.
+    if (!current.expired || isExpired({ when: current.when })) {
+      if (!confirm('This card’s date has passed, so restoring it removes the date. Restore it?')) return;
+      delete current.when;
+    }
+    delete current.expired;
+    current.order = Math.min(0, ...activeCards().map((c) => c.order)) - 1;
+    toast('Restored to your active cards');
+  } else {
+    current.expired = Date.now();
+    toast('Moved to Expired');
+  }
+  await putCards([current]);
+  current = null;
+  renderList();
 });
 $('#editDelete').addEventListener('click', async () => {
   if (!confirm(`Delete "${current.name}"? This can't be undone.`)) return;
   await deleteCard(current.id);
   current = null;
   toast('Card deleted');
-  renderList();
+  backToList();
 });
 
 // ---------- menu, backup, restore ----------
 $('#menuBtn').addEventListener('click', async () => {
-  $('#versionLine').textContent = `Version ${VERSION} · ${cards.length} card${cards.length === 1 ? '' : 's'} on this phone`;
+  $('#versionLine').textContent = `Version ${VERSION} · ${cards.length} card${cards.length === 1 ? '' : 's'} on this phone (${expiredCards().length} expired)`;
   show('menu');
 });
 $('#menuClose').addEventListener('click', () => renderList());
@@ -574,6 +738,8 @@ function cleanCard(c) {
     format: str(c.format, 40), text: str(c.text, 100000), bytes: str(c.bytes, 200000),
     mode: c.mode === 'bytes' ? 'bytes' : 'text', options: str(c.options, 40),
   };
+  if (typeof c.when === 'string' && whenToDate(c.when)) out.when = c.when;
+  if (Number.isFinite(c.expired) && c.expired > 0) out.expired = c.expired;
   if (out.kind === 'code') {
     out.svg = typeof c.svg === 'string' && c.svg.length < 3e6 ? normalizeSvg(c.svg) : null;
     if (!out.svg) return null;
