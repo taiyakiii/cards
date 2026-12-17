@@ -138,10 +138,160 @@ export function parseBCBP(s) {
   };
 }
 
+// ---------- page layout (text with positions, from a PDF or from OCR) ----------
+// A box is { text, x0, y0, x1, y1 } in page pixels, y growing downwards.
+
+// Join boxes into segments: same row, close together. A wide gap (another column) starts a new segment.
+export function segments(boxes) {
+  const bs = boxes
+    .map((b) => ({ ...b, text: (b.text || '').replace(/\s+/g, ' ').trim() }))
+    .filter((b) => b.text && b.y1 > b.y0)
+    .map((b) => ({ ...b, h: b.y1 - b.y0, cy: (b.y0 + b.y1) / 2 }))
+    .sort((a, b) => a.cy - b.cy || a.x0 - b.x0);
+  const rows = [];
+  for (const b of bs) {
+    // small marks (a "-" between two place names) join the line they sit inside
+    const row = rows.slice(-6).find((r) => Math.abs(r.cy - b.cy) < 0.45 * Math.min(r.h, b.h) ||
+      (b.h < 0.6 * r.h && Math.abs(r.cy - b.cy) < 0.3 * r.h));
+    if (row) row.items.push(b); else rows.push({ cy: b.cy, h: b.h, items: [b] });
+  }
+  const segs = [];
+  for (const r of rows) {
+    r.items.sort((a, b) => a.x0 - b.x0);
+    let cur = null;
+    for (const b of r.items) {
+      const gap = cur ? b.x0 - cur.x1 : Infinity;
+      if (cur && gap <= Math.max(1.2 * Math.max(cur.h, b.h), 6)) {
+        cur.text += (gap > 0.12 * b.h ? ' ' : '') + b.text;
+        Object.assign(cur, { x1: Math.max(cur.x1, b.x1), y0: Math.min(cur.y0, b.y0), y1: Math.max(cur.y1, b.y1), h: Math.max(cur.h, b.h) });
+      } else {
+        if (cur) segs.push(cur);
+        cur = { text: b.text, x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, h: b.h };
+      }
+    }
+    if (cur) segs.push(cur);
+  }
+  return segs.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0);
+}
+
+// "Seat" with "14D" printed underneath it becomes the line "Seat 14D".
+const LABEL_WORDS = 'seats?|row|section|sec\\.?|block|stand|tier|gate|platform|track|coach|car|carriage|entrance|entry|door|booking (?:number|no\\.?|ref(?:erence)?|code)|confirmation(?: (?:number|no\\.?|code))?|order (?:number|no\\.?|id)|ticket (?:number|no\\.?)|reservation(?: (?:number|code))?|pnr|record locator|boarding(?: time)?|departure(?: time)?|departs|doors(?: open)?|start(?: time)?|date|flight';
+const LABEL = new RegExp(`^(${LABEL_WORDS})\\s*:?$`, 'i');
+// a label run together with the heading next to it ("BOOKING NUMBER  BOARDING PASS")
+const LABEL_HEAD = new RegExp(`^(${LABEL_WORDS})\\s*:?(?=\\s+\\D+$)`, 'i');
+const OCR_SEAT = /^(?:sent|seal|scat|5eat|seai|sest)\s*:?$/i;   // how text reading sometimes sees "Seat"
+const SEAT_VALUE = /^[A-Z]?\d{1,3}[A-Z]?$/;
+function stackedPairs(segs) {
+  const out = [];
+  for (const seg of segs) {
+    const ocrSeat = OCR_SEAT.test(seg.text);
+    let l = seg;
+    if (!LABEL.test(seg.text) && !ocrSeat) {
+      const head = LABEL_HEAD.exec(seg.text);
+      if (!head) continue;
+      // estimate where the label part ends from its share of the characters
+      const x1 = seg.x0 + (seg.x1 - seg.x0) * head[0].length / seg.text.length;
+      l = { ...seg, text: head[0], x1 };
+    }
+    let best = null;
+    for (const v of segs) {
+      if (v === seg || LABEL.test(v.text)) continue;
+      const dy = v.y0 - l.y1;
+      const overlap = Math.min(l.x1, v.x1) - Math.max(l.x0, v.x0);
+      if (dy < -0.3 * l.h || dy > 2.2 * Math.max(l.h, v.h) || overlap < -0.5 * l.h) continue;
+      if (!best || dy < best.dy) best = { v, dy };
+    }
+    if ((ocrSeat || l !== seg) && !(best && /\d/.test(best.v.text))) continue;
+    if (ocrSeat && !SEAT_VALUE.test(best.v.text)) continue;
+    if (best) out.push({ text: `${ocrSeat ? 'Seat' : l.text.replace(/\s*:$/, '')} ${best.v.text}`, at: l });
+  }
+  return out;
+}
+
+const GENERIC_TITLE = /^(e-?tickets?|tickets?|your (?:e-?)?tickets?|mobile tickets?|boarding pass(?:es)?|booking(?: (?:number|confirmation|reference|details))?|order(?: (?:confirmation|details|summary|number))?|confirmation|receipt|invoice|admit one|general admission|print at home|this is your ticket|valid .*|page \d+(?: of \d+)?|passenger|adult|child|name|date|time|seats?|row|gate|section|from|to|depart\w*|arriv\w*|additional information|important information|terms.*|scan.*|qr code|barcode|your checklist.*|download .*|thank you.*|hello.*|hi .*|dear .*)$/i;
+const titleCase = (t) => (/[a-z]/.test(t) ? t : t.toLowerCase().replace(/(^|[\s\-/(])(\p{L})/gu, (m, a, b) => a + b.toUpperCase()));
+// A heading near the top of the page that isn't a date, a time, a label or boilerplate. Scored:
+// a route ("Springfield - Riverton") counts most, then a line sitting right above the date, then size.
+const ROUTE = /^\p{Lu}[\p{L}.'() ]{1,30}\s(?:-|–|—|→|>|to)\s\p{Lu}[\p{L}.'() ]{1,30}$/u;
+export function guessTitle(segs, pageHeight) {
+  const H = pageHeight || Math.max(1, ...segs.map((s) => s.y1));
+  const isDate = (t) => findDates(t, Date.now(), true).length > 0;
+  const ok = segs.filter((s) => {
+    const t = s.text, letters = (t.match(/\p{L}/gu) || []).length;
+    return s.y0 < 0.45 * H && t.length >= 3 && t.length <= 48 && letters >= 4 && letters / t.length > 0.6 &&
+      !GENERIC_TITLE.test(t.replace(/[:!.]+$/, '')) && !/https?:|www\.|@|\.com\b/i.test(t) &&
+      !new RegExp(TIME_ANY, 'i').test(t) && !isDate(t) && !LABEL.test(t) && !OCR_SEAT.test(t);
+  });
+  if (!ok.length) return '';
+  const dates = segs.filter((s) => s.y0 < 0.6 * H && isDate(s.text));
+  const max = Math.max(...ok.map((s) => s.h)), med = median(segs.map((x) => x.h));
+  const score = (s) => {
+    let v = 0;
+    if (ROUTE.test(s.text)) v += 3;
+    if (dates.some((d) => d.y0 >= s.y1 - 0.2 * s.h && d.y0 - s.y1 < 2.5 * s.h && Math.abs(d.x0 - s.x0) < 2 * s.h)) v += 2;
+    if (s.h >= 0.88 * max && s.h >= 1.15 * med) v += 1.5;
+    if (/\s/.test(s.text.trim())) v += 0.5;
+    return v;
+  };
+  const best = ok.map((s) => ({ s, v: score(s) })).filter((x) => x.v >= 1.5)
+    .sort((a, b) => b.v - a.v || a.s.y0 - b.s.y0)[0];
+  const t = best ? best.s.text.replace(/[:!]+$/, '').replace(/^(?:e-?tickets?|tickets?|boarding pass|your tickets? for)\s*[:\-–|]?\s+(?=\S{3})/i, '').trim() : '';
+  return t ? titleCase(t).slice(0, 40) : '';
+}
+function median(a) { const s = [...a].sort((x, y) => x - y); return s.length ? s[s.length >> 1] : 0; }
+
+// Is this code a "download our app" / social-media style code rather than the ticket?
+const PROMO_TEXT = /\b(download|our app|the app|mobile app|app store|google play|play store|get it on|follow us|instagram|facebook|tiktok|survey|feedback|review us|newsletter|scan (?:the |this )?(?:qr )?code with your (?:mobile|phone)|scan to (?:download|learn|find out|visit|follow))\b/i;
+const TICKET_TEXT = /\b(boarding|seats?|tickets?|admit|admission|entry|entrance|gate|passenger|valid (?:for|on|in)|scan (?:at|on) (?:entry|the gate|the door))\b/i;
+const PROMO_HOST = /(^|\.)(go\.link|onelink\.me|app\.link|page\.link|apps\.apple\.com|itunes\.apple\.com|play\.google\.com|linktr\.ee|instagram\.com|facebook\.com|tiktok\.com|x\.com|twitter\.com|youtube\.com)$/i;
+export function isPromoCode(code, segs, payload) {
+  const host = /^https?:\/\/([^/?#:]+)/i.exec((payload || '').trim())?.[1];
+  if (host && PROMO_HOST.test(host)) return true;
+  const dist = (s) => Math.hypot(Math.max(0, code.x0 - s.x1, s.x0 - code.x1), Math.max(0, code.y0 - s.y1, s.y0 - code.y1));
+  const near = (re) => Math.min(Infinity, ...segs.filter((s) => re.test(s.text)).map(dist));
+  const size = Math.max(code.x1 - code.x0, code.y1 - code.y0);
+  const promo = near(PROMO_TEXT), ticket = near(TICKET_TEXT);
+  return promo < 1.5 * size && promo < ticket;
+}
+
+// Turn a page's boxes into text for the matchers: segments line by line, then stacked label/value pairs.
+export function layoutText(boxes) {
+  const segs = segments(boxes || []);
+  const pairs = stackedPairs(segs);
+  // where each text line sits on the page (pairs sit where their label is)
+  const lineBoxes = [...segs, ...pairs.map((p) => p.at)];
+  return { segs, lineBoxes, text: [...segs.map((s) => s.text), ...pairs.map((p) => p.text)].join('\n') };
+}
+
 // ---------- main entry ----------
-// text: what's printed on the ticket (may be empty); payload: the code's decoded text.
+// source: the ticket's printed text, as a string or as { boxes, height } (positions allow pairing
+// stacked labels and guessing a title). payload: the code's decoded text.
 // Returns { name, note, date: "YYYY-MM-DD"|"", time: "HH:MM"|"", found: [labels] }
-export function extractInfo(text, payload, { now = Date.now(), mdy = true, fmtTime = (t) => t } = {}) {
+export function extractInfo(source, payload, { now = Date.now(), mdy = true, fmtTime = (t) => t } = {}) {
+  let text = typeof source === 'string' ? source : '', segs = [], lineBoxes = [];
+  if (source && typeof source === 'object') ({ text, segs, lineBoxes } = layoutText(source.boxes));
+  // Seat-type details: with positions known, take the match nearest the ticket's code and ignore
+  // ones far away on the page (map labels like "Row 34" restaurant, small print).
+  const code = source && typeof source === 'object' ? source.code : null;
+  const H = (source && source.height) || 0;
+  const near = (re, ok = () => true) => {
+    if (!code || !H || !lineBoxes.length) return first(text, re, ok);
+    const starts = [0];
+    for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
+    const cx = (code.x0 + code.x1) / 2, cy = (code.y0 + code.y1) / 2;
+    let best = null;
+    for (const m of text.matchAll(new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g'))) {
+      if (!ok(m)) continue;
+      let line = starts.length - 1;
+      while (starts[line] > m.index) line--;
+      const b = lineBoxes[line];
+      if (!b) continue;
+      const d = Math.hypot(Math.max(0, b.x0 - cx, cx - b.x1), Math.max(0, b.y0 - cy, cy - b.y1));
+      if (d <= 0.45 * H && (!best || d < best.d)) best = { m, d, b };
+    }
+    if (best) best.m.box = best.b;
+    return best ? best.m : null;
+  };
   text = (text || '').normalize('NFKC').replace(/[|¦]/g, ' ').replace(/[ \t]+/g, ' ').replace(/\r/g, '');
   const parts = [];
   const found = [];
@@ -165,14 +315,23 @@ export function extractInfo(text, payload, { now = Date.now(), mdy = true, fmtTi
   }
 
   // Seat details
-  const sec = first(text, /\b(?:section|sect?\.?|block|stand|tier)\b\s*[:#-]?\s*([A-Z]{0,3}\d{1,4}[A-Z]?|[A-Z]{1,3})\b/i, (m) => upperOrDigits(m[1]));
-  const row = first(text, /\brow\b\s*[:#-]?\s*(\d{1,3}|[A-Z]{1,2})\b/i, (m) => upperOrDigits(m[1]));
-  const seat = bp?.seat || first(text, /\bseats?\b\s*(?:no\.?|number|#)?\s*[:#-]?\s*(\d{1,3}[A-K]?|[A-Z]{1,2}-?\d{1,3})\b(?![:.]\d)/i, (m) => /\d/.test(m[1]))?.[1];
+  let sec = near( /\b(?:section|sect?\.?|block|stand|tier)\b\s*[:#-]?\s*([A-Z]{0,3}\d{1,4}[A-Z]?|[A-Z]{1,3})\b/i, (m) => upperOrDigits(m[1]));
+  let row = near( /\brow\b\s*[:#-]?\s*(\d{1,3}|[A-Z]{1,2})\b/i, (m) => upperOrDigits(m[1]));
+  const seatM = bp?.seat ? null : near( /\bseats?\b\s*(?:no\.?|number|#)?\s*[:#-]?\s*(\d{1,3}[A-K]?|[A-Z]{1,2}-?\d{1,3})\b(?![:.]\d)/i, (m) => /\d/.test(m[1]));
+  const seat = bp?.seat || seatM?.[1];
+  // A row or section belongs with the seat: one printed far from it is something else ("Row 34" on a map).
+  const apart = (a, b) => Math.hypot(Math.max(0, a.x0 - b.x1, b.x0 - a.x1), Math.max(0, a.y0 - b.y1, b.y0 - a.y1));
+  if (seatM?.box && H) {
+    if (row?.box && apart(row.box, seatM.box) > 0.12 * H) row = null;
+    if (sec?.box && apart(sec.box, seatM.box) > 0.12 * H) sec = null;
+  }
   put('Sec', sec?.[1], 'section');
   put('Row', row?.[1], 'row');
   put('Seat', seat?.toUpperCase(), 'seat');
-  put('Gate', first(text, /\bgate\b\s*[:#-]?\s*([A-Z]?\d{1,3}[A-Z]?)\b(?![:.]\d)/i, (m) => /^[A-Z]?\d/.test(m[1]))?.[1]?.toUpperCase(), 'gate');
-  put('Entrance', first(text, /\b(?:entrance|entry|portal|door)\b\s*[:#-]?\s*([A-Z]?\d{1,3}[A-Z]?)\b(?![:.]\d)/i, (m) => /^[A-Z]?\d/.test(m[1]))?.[1]?.toUpperCase(), 'entrance');
+  put('Gate', near( /\bgate\b\s*[:#-]?\s*([A-Z]?\d{1,3}[A-Z]?)\b(?![:.]\d)/i, (m) => /^[A-Z]?\d/.test(m[1]))?.[1]?.toUpperCase(), 'gate');
+  put('Coach', near( /\b(?:coach|car|carriage|wagon)\b\s*(?:no\.?|#)?\s*[:#-]?\s*(\d{1,3}[A-Z]?)\b(?![:.]\d)/i)?.[1], 'coach');
+  put('Platform', near( /\b(?:platform|track)\b\s*[:#-]?\s*(\d{1,2}[A-Z]?)\b(?![:.]\d)/i)?.[1], 'platform');
+  put('Entrance', near( /\b(?:entrance|entry|portal|door)\b\s*[:#-]?\s*([A-Z]?\d{1,3}[A-Z]?)\b(?![:.]\d)/i, (m) => /^[A-Z]?\d/.test(m[1]))?.[1]?.toUpperCase(), 'entrance');
 
   // Times
   const boards = kwTime(text, 'board(?:s|ing)?(?:\\s*(?:time|starts?|begins?|from|at))?');
@@ -190,12 +349,14 @@ export function extractInfo(text, payload, { now = Date.now(), mdy = true, fmtTi
     ['Order', 'order\\s*(?:no\\.?|number|#|id|ref(?:erence)?)?'],
     ['Ticket', 'e?-?ticket(?:\\s*(?:no\\.?|number|#|id|code))?'],
   ];
-  const refOk = (v) => v.length >= 4 && (/\d/.test(v) ? /[A-Z0-9]/.test(v) : /^[A-Z]{5,8}$/.test(v)) && !/^\d{1,2}[:.]\d{2}$/.test(v);
+  // Letters-only references must look like an airline/rail code (6 capitals) and not a common word.
+  const WORDS = /^(NUMBER|DETAILS|STATUS|PLEASE|ADULTS?|TICKETS?|BOOKED|ORDERS?|CHANGE|CANCEL|RETURN|SINGLE|ONLINE|MOBILE|BUTTON|SELECT|BOARDING|ENTRY)$/;
+  const refOk = (v) => (v = v.replace(/ /g, '')).length >= 4 && (/\d/.test(v) ? /[A-Z0-9]/.test(v) : /^[A-Z]{6}$/.test(v) && !WORDS.test(v)) && !/^\d{1,2}[:.]\d{2}$/.test(v);
   let gotRef = false;
   if (bp?.pnr) { put('Ref', bp.pnr, 'reference'); gotRef = true; }
   for (const [label, kw] of refLabels) {
     if (label === 'Ref' && gotRef) continue;
-    const m = first(text, new RegExp(`\\b(?:${kw})\\b\\s*[:#-]?\\s*#?\\s*([A-Z0-9][A-Z0-9-]{3,24})\\b`, 'i'), (x) => refOk(x[1]));
+    const m = first(text, new RegExp(`\\b(?:${kw})\\b\\s*[:#-]?\\s*#?\\s*(\\d{2,5}(?: \\d{2,5}){1,4}(?![\\w:.])|[A-Z0-9][A-Z0-9-]{3,24})\\b`, 'i'), (x) => refOk(x[1]));
     if (m) { put(label, m[1], 'reference'); gotRef = true; }
   }
   // The code's content printed on the ticket as a number (membership/loyalty cards, ticket IDs)
@@ -218,8 +379,15 @@ export function extractInfo(text, payload, { now = Date.now(), mdy = true, fmtTi
       const m = first(picked.line, new RegExp(TIME_ANY, 'i'), (x) => parseTime(x[1]) && !/\b(arriv\w*|arr\.?|board\w*|doors?)\b[^\n\d]{0,14}$/i.test(picked.line.slice(0, x.index)));
       onLine = m && parseTime(m[1]);
     }
-    time = departs || starts || onLine || doors || boards || '';
+    let after = null;   // e.g. a timetable: the date, then "07:45 AM  Springfield (Central Station)" underneath
+    if (picked && picked.date === date && !onLine) {
+      const next = text.slice(picked.end).split('\n').slice(0, 4).join('\n');
+      const m = first(next, new RegExp(TIME_ANY, 'i'), (x) => parseTime(x[1]) && !/\b(arriv\w*|arr\.?)\b[^\n\d]{0,14}$/i.test(next.slice(0, x.index)));
+      after = m && parseTime(m[1]);
+    }
+    time = departs || starts || onLine || after || doors || boards || '';
     if (time) found.push('time');
   }
+  if (!name && segs.length) name = guessTitle(segs, source.height);
   return { name, note: parts.join(' · ').slice(0, 200), date, time, found };
 }

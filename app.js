@@ -2,9 +2,9 @@
 // Codes are read on the device (zxing-wasm, pdf.js), redrawn as SVG, and stored in IndexedDB.
 // Nothing is sent anywhere: the only network requests are for this app's own files.
 
-import { extractInfo, isExpired, expiresAt, whenToDate, joinWhen } from './extract.js';
+import { extractInfo, isExpired, expiresAt, whenToDate, joinWhen, segments, isPromoCode } from './extract.js';
 
-const VERSION = '19017cc535';
+const VERSION = '88fe2fa989';
 const $ = (sel) => document.querySelector(sel);
 const COLORS = ['#0a66d8', '#1a7f37', '#c62828', '#8250df', '#bc4c00', '#1b7c83', '#9a6700', '#4b5563'];
 const READ_FORMATS = ['QRCode', 'MicroQRCode', 'RMQRCode', 'Aztec', 'PDF417', 'DataMatrix', 'Code128',
@@ -158,15 +158,22 @@ async function ocrWorker() {
     gzip: true, cacheMethod: 'none', workerBlobURL: false,
   });
 }
+// Returns the words it can read, with their positions on the canvas: [{ text, x0, y0, x1, y1 }].
 async function ocr(state, canvas) {
   try {
     state.worker ??= await ocrWorker();
     const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
-    const { data } = await state.worker.recognize(blob);
-    return data.text || '';
+    const { data } = await state.worker.recognize(blob, {}, { text: true, blocks: true });
+    const boxes = [];
+    for (const b of data.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || []) {
+      for (const w of l.words || []) if (w.confidence >= 35 && w.text.trim()) boxes.push({ text: w.text, ...w.bbox });
+    }
+    // Older output shapes: fall back to plain lines of text
+    if (!boxes.length && data.text) data.text.split('\n').forEach((t, i) => boxes.push({ text: t, x0: 0, x1: 1000, y0: i * 20, y1: i * 20 + 16 }));
+    return boxes;
   } catch (e) {
     console.warn('Text recognition unavailable:', e);
-    return '';
+    return [];
   }
 }
 
@@ -219,10 +226,17 @@ async function* pdfPages(file) {
       const vp = page.getViewport({ scale });
       const [c, ctx] = makeCanvas(vp.width, vp.height);
       await page.render({ canvasContext: ctx, viewport: vp, background: '#ffffff' }).promise;
-      let text = '';
-      try { text = (await page.getTextContent()).items.map((t) => t.str + (t.hasEOL ? '\n' : ' ')).join(''); } catch { /* no text layer */ }
+      const boxes = [];
+      try {
+        for (const t of (await page.getTextContent()).items) {
+          if (!t.str || !t.str.trim()) continue;
+          const m = lib.Util.transform(vp.transform, t.transform);
+          const h = Math.hypot(m[2], m[3]), w = t.width * scale;
+          if (h > 0) boxes.push({ text: t.str, x0: m[4], x1: m[4] + w, y0: m[5] - h, y1: m[5] });
+        }
+      } catch { /* no text layer */ }
       page.cleanup();
-      yield { canvas: c, text, page: i, pages: n, total: doc.numPages };
+      yield { canvas: c, boxes, page: i, pages: n, total: doc.numPages };
     }
   } finally { await task.destroy(); }
 }
@@ -275,7 +289,8 @@ async function redraw(zx, r) {
 }
 
 // Returns { found: [candidate...], fallback, fallbackInfo, skippedPages }.
-// Each candidate carries `info`: details read from the ticket text (see extract.js).
+// Each candidate carries `info` (details read from the ticket, see extract.js) and `promo`
+// (looks like a "download our app" code rather than the ticket).
 async function scanFile(file) {
   const zx = await zxing();
   const found = [];
@@ -283,27 +298,34 @@ async function scanFile(file) {
   const seen = new Set();
   const ocrState = {};
   const infoOpts = { mdy: MDY, fmtTime };
-  const handle = async (canvas, page, pdfText, label) => {
+  const handle = async (canvas, page, pdfBoxes, label) => {
     if (!fallback) fallback = scaledPng(canvas, 0, 0, canvas.width, canvas.height, 1600);
     const img = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, canvas.width, canvas.height);
     const results = (await zx.readBarcodes(img, READ_OPTS)).filter((r) => r.isValid);
-    const fresh = [];
+    // Text on the page: the PDF's own text if it has any, otherwise read it from the image.
+    let boxes = pdfBoxes || [];
+    if (boxes.map((b) => b.text).join('').replace(/\s/g, '').length < 20 && (results.length || page <= 1)) {
+      await busy(`Reading the text on the ticket…${label}`);
+      boxes = await ocr(ocrState, canvas);
+    }
+    const segs = segments(boxes);
+    window.__pages?.push({ page, codes: results.map((r) => r.format + ' ' + r.text.slice(0, 40)), segs: segs.map((g) => `${Math.round(g.x0)},${Math.round(g.y0)},${Math.round(g.h)} ${g.text}`) });
     for (const r of results) {
       const bytes = new Uint8Array(r.bytes);
-      const key = r.format + ':' + toB64(bytes);
+      const pts = [r.position.topLeft, r.position.topRight, r.position.bottomRight, r.position.bottomLeft];
+      const box = { x0: Math.min(...pts.map((q) => q.x)), x1: Math.max(...pts.map((q) => q.x)),
+        y0: Math.min(...pts.map((q) => q.y)), y1: Math.max(...pts.map((q) => q.y)) };
+      const promo = isPromoCode(box, segs, r.text);
+      const info = extractInfo({ boxes, height: canvas.height, code: box }, promo ? '' : r.text, infoOpts);
+      // The same code can be printed on several pages for different trips (one booking link for an
+      // outbound and a return ticket): keep it once per distinct set of details. Promo codes: once.
+      const key = r.format + ':' + toB64(bytes) + (promo ? '' : `|${info.name}|${info.date}|${info.time}|${info.note}`);
       if (seen.has(key)) continue;
       seen.add(key);
       const res = { format: r.format, text: r.text, bytes, contentType: r.contentType, ecLevel: r.ecLevel };
-      fresh.push({ ...res, page, crop: cropAround(canvas, r.position), redrawn: await redraw(zx, res) });
+      found.push({ ...res, page, promo, info, crop: cropAround(canvas, r.position), redrawn: await redraw(zx, res) });
     }
-    // Text on the page: the PDF's own text if it has any, otherwise read it from the image.
-    let text = pdfText || '';
-    if (text.replace(/\s/g, '').length < 20 && (fresh.length || page <= 1)) {
-      await busy(`Reading the text on the ticket…${label}`);
-      text = await ocr(ocrState, canvas);
-    }
-    for (const f of fresh) { f.info = extractInfo(text, f.text, infoOpts); found.push(f); }
-    if (!fallbackInfo) fallbackInfo = extractInfo(text, '', infoOpts);
+    if (!fallbackInfo) fallbackInfo = extractInfo({ boxes, height: canvas.height }, '', infoOpts);
     canvas.width = canvas.height = 0;   // free memory early (matters on phones)
   };
   try {
@@ -311,16 +333,17 @@ async function scanFile(file) {
       for await (const p of pdfPages(file)) {
         const label = p.pages > 1 ? ` page ${p.page} of ${p.pages}` : '';
         await busy(`Looking for codes…${label}`);
-        await handle(p.canvas, p.pages > 1 ? p.page : 0, p.text, label);
+        await handle(p.canvas, p.pages > 1 ? p.page : 0, p.boxes, label);
         skippedPages = p.total - p.pages;
       }
     } else {
       await busy('Looking for codes…');
-      await handle(await imagePage(file), 0, '', '');
+      await handle(await imagePage(file), 0, [], '');
     }
   } finally {
     ocrState.worker?.terminate().catch(() => {});
   }
+  found.sort((a, b) => a.promo - b.promo);   // tickets first, app/website codes last (stable otherwise)
   return { found, fallback, fallbackInfo, skippedPages };
 }
 
@@ -399,9 +422,18 @@ $('#fileInput').addEventListener('change', async () => {
     await busy('Reading…');
     const res = await scanFile(file);
     scan = { ...res, added: new Set(), fileName: file.name || '' };
+    nameCandidates();
     if (res.skippedPages) toast(`Only the first ${MAX_PDF_PAGES} pages were checked.`);
     if (!res.found.length) return showNoCode();
+    const tickets = res.found.filter((f) => !f.promo);
     if (res.found.length === 1) return startDetails(0);
+    if (tickets.length === 1) {
+      const others = res.found.length - 1;
+      toast(`Skipped ${others} other code${others === 1 ? '' : 's'} that link${others === 1 ? 's' : ''} to an app or website.`, 4000);
+      scan.found = tickets;
+      nameCandidates();
+      return startDetails(0);
+    }
     showPicker();
   } catch (e) {
     console.error(e);
@@ -419,6 +451,8 @@ function showNoCode() {
 $('#nocodeCancel').addEventListener('click', () => renderList());
 $('#nocodeSave').addEventListener('click', () => {
   draft = baseDraft(); draft.kind = 'image'; draft.image = scan.fallback; draft._info = scan.fallbackInfo;
+  const fi = scan.fallbackInfo || {};
+  draft._name = fi.name || guessName() || (fi.date ? `Ticket · ${fmtDay(fi.date + 'T12:00')}` : 'Picture');
   openDetails(null);
 });
 
@@ -426,16 +460,20 @@ function showPicker() {
   releaseUrls();
   const ul = $('#pickList');
   ul.replaceChildren();
-  $('#pickHint').textContent = `This file has ${scan.found.length} codes. Tap each one you want to keep as a card.`;
+  const others = scan.found.filter((f) => f.promo).length;
+  $('#pickHint').textContent = `This file has ${scan.found.length} codes. Tap each one you want to keep as a card.` +
+    (others ? ` The last ${others === 1 ? "one links to an app or website, so it's probably not a ticket." : others + " link to an app or website, so they're probably not tickets."}` : '');
   scan.found.forEach((f, i) => {
     const li = document.createElement('li');
     const b = document.createElement('button');
-    b.className = 'pick' + (scan.added.has(i) ? ' added' : '');
+    b.className = 'pick' + (scan.added.has(i) ? ' added' : '') + (f.promo ? ' other' : '');
     const img = document.createElement('img');
     img.alt = ''; img.src = f.redrawn ? svgUrl(f.redrawn.svg) : f.crop;
     const meta = document.createElement('span'); meta.className = 'meta';
-    const t = document.createElement('b'); t.textContent = fmtName(f.format) + (f.page ? ` · page ${f.page}` : '');
-    const sub = document.createElement('span'); sub.textContent = f.info?.note || f.text || `${f.bytes.length} bytes of data`;
+    const t = document.createElement('b'); t.textContent = scan.names[i];
+    const when = f.info?.date ? fmtWhen(joinWhen(f.info.date, f.info.time)) : '';
+    const what = f.promo ? 'probably not a ticket' : [f.info?.note, when].filter(Boolean).join(' · ') || f.text || `${f.bytes.length} bytes of data`;
+    const sub = document.createElement('span'); sub.textContent = [f.page ? `page ${f.page}` : '', what].filter(Boolean).join(' · ');
     meta.append(t, sub);
     b.append(img, meta);
     if (scan.added.has(i)) { const badge = document.createElement('span'); badge.className = 'badge'; badge.textContent = 'Added'; b.append(badge); }
@@ -449,6 +487,21 @@ $('#pickDone').addEventListener('click', () => { scan = null; renderList(); });
 function baseDraft() {
   return { id: newId(), name: '', note: '', color: COLORS[cards.length % COLORS.length], created: Date.now() };
 }
+const linkHost = (payload) => /^https?:\/\/([^/?#:]+)/i.exec((payload || '').trim())?.[1]?.replace(/^www\./i, '') || '';
+function hostBrand(payload) {
+  const parts = linkHost(payload).split('.');
+  const core = parts.length >= 2 ? parts[parts.length - 2] : '';
+  return core.length >= 3 && !/^(link|app|bit|qr|url|tinyurl|onelink|page|go|co|com)$/i.test(core) ? core[0].toUpperCase() + core.slice(1) : '';
+}
+// A name for every card, so the field is never empty: what the ticket says, else who issued the
+// code, else the file name, else the kind of code and its date. Repeats get "(1 of 2)", "(2 of 2)".
+function nameCandidates() {
+  const names = scan.found.map((f) => (f.promo ? `Link to ${linkHost(f.text) || 'a website'}` : '') || f.info?.name ||
+    hostBrand(f.text) || guessName() || fmtName(f.format) + (f.info?.date ? ` · ${fmtDay(f.info.date + 'T12:00')}` : ''));
+  const total = {}, seen = {};
+  for (const n of names) total[n] = (total[n] || 0) + 1;
+  scan.names = names.map((n) => (total[n] > 1 ? `${n} (${(seen[n] = (seen[n] || 0) + 1)} of ${total[n]})` : n));
+}
 function guessName() {
   const n = scan.fileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
   return /^(img|image|screenshot|scan|photo|file|document|download|untitled|e?ticket)?[\s\d.]*$/i.test(n) || n.length > 40 ? '' : n;
@@ -458,7 +511,7 @@ function startDetails(index) {
   const f = scan.found[index];
   draft = baseDraft();
   draft.format = f.format; draft.text = f.text; draft.bytes = toB64(f.bytes);
-  draft._crop = f.crop; draft._redrawn = f.redrawn; draft._info = f.info;
+  draft._crop = f.crop; draft._redrawn = f.redrawn; draft._info = f.info; draft._name = scan.names?.[index] || '';
   if (f.redrawn) Object.assign(draft, { kind: 'code', svg: f.redrawn.svg, mode: f.redrawn.mode, options: f.redrawn.options });
   else Object.assign(draft, { kind: 'image', image: f.crop });
   openDetails(index);
@@ -506,8 +559,7 @@ function openDetails(index) {
   $('#detailsImg').src = draft.kind === 'image' ? draft.image : svgUrl(draft.svg);
   $('#detailsImg').classList.toggle('photo', draft.kind === 'image');
   const info = draft._info || {};
-  const fileName = scan && index !== null && scan.found.length === 1 ? guessName() : '';
-  $('#detailsName').value = info.name || fileName;
+  $('#detailsName').value = draft._name || info.name || '';
   $('#detailsNote').value = info.note || '';
   $('#detailsDate').value = info.date || '';
   $('#detailsTime').value = info.date ? info.time || '' : '';
